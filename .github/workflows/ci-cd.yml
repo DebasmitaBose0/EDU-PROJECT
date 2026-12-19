@@ -1,0 +1,176 @@
+# =============================================================================
+# Production CI/CD Pipeline for Next.js 16 on Vercel
+# =============================================================================
+# Stages:
+#   1. `quality-and-build` : Deterministic install, .next/cache restoration,
+#                            ESLint, TypeScript check, and Next.js build.
+#   2. `deploy-preview`    : Pull-request prebuilt preview deployment to Vercel.
+#   3. `deploy-production` : Production deployment on pushes to `main` + /api/health
+#                            smoke verification.
+#
+# Required GitHub Repository Secrets (for Actions-driven deploys):
+#   - VERCEL_TOKEN      : Vercel Personal Access Token
+#   - VERCEL_ORG_ID     : Found in `.vercel/project.json` after `vercel link`
+#   - VERCEL_PROJECT_ID : Found in `.vercel/project.json` after `vercel link`
+# =============================================================================
+
+name: CI/CD Production Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Cancel outdated CI runs on pull requests, but never interrupt an in-flight production deploy.
+concurrency:
+  group: ci-cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  deployments: write
+  pull-requests: write
+
+jobs:
+  quality-and-build:
+    name: Lint, Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Cache ~/.npm automatically using package-lock.json to speed up dependency installs.
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      # Use `npm ci` for reproducible installs strictly matching package-lock.json.
+      - name: Install dependencies
+        run: npm ci
+
+      # Persist Next.js build & Turbopack caches across CI runs for faster incremental builds.
+      - name: Cache Next.js build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.next/cache
+          key: ${{ runner.os }}-nextjs-${{ hashFiles('package-lock.json') }}-${{ hashFiles('src/**', 'next.config.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-nextjs-${{ hashFiles('package-lock.json') }}-
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        run: npm run typecheck
+
+      # Verify full Next.js 16 production compilation and Cache Components prerendering.
+      - name: Build production bundle
+        env:
+          NEXT_PUBLIC_APP_NAME: ${{ vars.NEXT_PUBLIC_APP_NAME || 'EDu Cloud Platform' }}
+          NEXT_PUBLIC_APP_ENV: ${{ github.event_name == 'pull_request' && 'preview' || 'production' }}
+          NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://edu-cloud-platform.vercel.app' }}
+        run: npm run build
+
+  deploy-preview:
+    name: Deploy Vercel Preview
+    needs: quality-and-build
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: preview
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies & Vercel CLI
+        run: |
+          npm ci
+          npm install --global vercel@latest
+
+      - name: Pull preview env, build & deploy to Vercel
+        id: vercel_preview
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "${VERCEL_TOKEN:-}" ] || [ -z "${VERCEL_ORG_ID:-}" ] || [ -z "${VERCEL_PROJECT_ID:-}" ]; then
+            echo "::notice::VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID secrets are not set; skipping Actions preview deploy (Vercel Git integration may deploy directly)."
+            exit 0
+          fi
+
+          # Pull Vercel Preview environment variables & project config into `.vercel/`.
+          vercel pull --yes --environment=preview --token="$VERCEL_TOKEN"
+
+          # Build `.vercel/output` deterministically inside GitHub Actions.
+          vercel build --token="$VERCEL_TOKEN"
+
+          # Upload prebuilt artifacts directly to Vercel without rebuilding remotely.
+          PREVIEW_URL=$(vercel deploy --prebuilt --token="$VERCEL_TOKEN")
+          echo "url=$PREVIEW_URL" >> "$GITHUB_OUTPUT"
+          echo "### Preview Deployment\n- URL: $PREVIEW_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-production:
+    name: Deploy Vercel Production
+    needs: quality-and-build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.vercel_prod.outputs.url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies & Vercel CLI
+        run: |
+          npm ci
+          npm install --global vercel@latest
+
+      - name: Pull production env, build & deploy to Vercel
+        id: vercel_prod
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "${VERCEL_TOKEN:-}" ] || [ -z "${VERCEL_ORG_ID:-}" ] || [ -z "${VERCEL_PROJECT_ID:-}" ]; then
+            echo "::notice::VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID secrets are not set; skipping Actions production deploy."
+            exit 0
+          fi
+
+          # Pull Vercel Production environment variables & project config into `.vercel/`.
+          vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+
+          # Build `.vercel/output` with production environment variables.
+          vercel build --prod --token="$VERCEL_TOKEN"
+
+          # Promote prebuilt bundle directly to production.
+          PROD_URL=$(vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN")
+          echo "url=$PROD_URL" >> "$GITHUB_OUTPUT"
+          echo "### Production Deployment\n- URL: $PROD_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test /api/health
+        if: steps.vercel_prod.outputs.url != ''
+        run: |
+          curl --fail --silent --show-error --retry 3 --retry-delay 3 \
+            "${{ steps.vercel_prod.outputs.url }}/api/health"
